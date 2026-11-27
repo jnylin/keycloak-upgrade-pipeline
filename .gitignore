@@ -1,0 +1,8 @@
+deploy.conf
+*.local.conf
+dist/
+work/
+*.dump
+*.sql
+!sanitize.sql
+.tested

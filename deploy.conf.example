@@ -1,0 +1,38 @@
+# Copy to deploy.conf (which is in .gitignore) and fill in.
+
+# ---- Sources ------------------------------------------------------------------
+# The repositories are fetched as bare clones into CACHE_DIR from GIT_BASE/<repo>.git.
+GIT_BASE=git@gitlab.example.org:my-group
+# Local test before anything is pushed: fetch from local clones instead.
+# deploy.sh still requires every ref to exist on GIT_BASE.
+#LOCAL_REPOS=$HOME/src
+#CACHE_DIR=$HOME/.cache/keycloak-upgrade-pipeline
+
+# ---- Local test (test.sh) -------------------------------------------------------
+# Pristine unpacked Keycloak distribution (or .tar.gz) for KEYCLOAK_VERSION.
+KC_DIST=/opt/keycloak-26.8.2
+# Sanitized dump of the production database (see README, "Production dump").
+# The unsanitized dump must never leave the server.
+PROD_DUMP=$HOME/keycloak-dumps/keycloak-sanitized.dump
+# Same major version as production.
+PG_IMAGE=postgres:16-alpine
+# Schema in the production database (usually public).
+DB_SCHEMA=public
+# Ports for the test instance (127.0.0.1 only).
+TEST_HTTP_PORT=18080
+TEST_MGMT_PORT=19000
+TEST_PG_PORT=15432
+#PG_CONTAINER=kc-upgrade-test-pg
+#WORK_DIR=./work
+
+# ---- Deploy (deploy.sh, run manually only) --------------------------------------
+# SSH target. Empty = local target (for trying out the script).
+SSH_HOST=deploy@keycloak.example.org
+# The Keycloak directory on the server for the version being deployed. A new
+# directory, not the one production runs from (KC_LINK points to that one).
+KC_HOME_PROD=/opt/keycloak-26.8.2
+#KC_LINK=/opt/keycloak
+# E.g. "sudo" if the directory is owned by root/keycloak. Requires sudo WITHOUT a password.
+#REMOTE_SUDO=sudo
+# How long a local test stays valid.
+TEST_MAX_AGE_DAYS=14

@@ -2,7 +2,8 @@
 # Checks that a Keycloak installation has the providers and themes listed in release.env.
 #
 #   ./check.sh [--kc-home DIR]                 static: files, sha256, META-INF/services, themes
-#              [--url URL --client-id ID]      runtime: /admin/serverinfo (secret in $KC_CHECK_SECRET)
+#              [--url URL --client-id ID]      runtime: /admin/serverinfo, login and error pages
+#                                              (secret in $KC_CHECK_SECRET)
 #              [--log FILE]                    look for errors in Keycloak's startup log
 #              [--compare OLD_KC_HOME]         did anything go missing compared to the previous installation?
 #              [--no-dist]                     do not compare sha256 with dist/ (e.g. a hand-installed KC)
@@ -22,7 +23,7 @@ while [[ $# -gt 0 ]]; do
         --compare)   COMPARE="${2%/}"; shift ;;
         --no-dist)   USE_DIST=0 ;;
         -c)          CONF="$2"; shift ;;
-        -h|--help)   sed -n '2,11p' "$0"; exit 0 ;;
+        -h|--help)   sed -n '2,12p' "$0"; exit 0 ;;
         *) die "Unknown argument: $1" ;;
     esac
     shift
@@ -113,6 +114,112 @@ if [[ $USE_DIST -eq 1 ]]; then
     fi
 fi
 
+# ---- Rendered pages (called from the runtime section) ------------------------------
+# A theme can be loaded and still fail to render, e.g. a template.ftl copied from an
+# older Keycloak. For every realm and client whose login theme is in release.env,
+# fetch the login page and the error page and check that they render with the theme.
+PKCE_CHALLENGE=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM   # any valid S256 challenge
+
+# GET $1 without following redirects. Body in $PAGE_BODY, prints "status location".
+fetch_page() {
+    curl -s --max-time 30 -o "$PAGE_BODY" -w '%{http_code} %{redirect_url}\n' "$1" || echo "000 "
+}
+
+# Reads a client (JSON) on stdin, prints a redirect_uri Keycloak accepts for it, or nothing.
+# $1 = Keycloak's base URL as the realm's issuer gives it (relative URIs resolve against it).
+redirect_uri_for() {
+    jq -r --arg base "$1" '
+        (if (.rootUrl // "") | test("^https?://") then .rootUrl else $base end) as $root
+        | [.redirectUris[]?
+           | if . == "*" then "/" else . end
+           | sub("\\*$"; "")
+           | select(contains("*") or startswith("+") | not)
+           | if startswith("/") then $root + . else . end
+           | select(test("^https?://"))]
+        | first // empty'
+}
+
+# $1 realm, $2 client JSON, $3 theme, $4 label. Login page: 200 and the theme's resources.
+check_login_page() {
+    local realm=$1 client=$2 theme=$3 label=$4 issuer base redirect cid url st loc
+    issuer=$(curl -sf --max-time 30 "$URL/realms/$realm/.well-known/openid-configuration" | jq -r .issuer) || issuer=""
+    base=${issuer%/realms/*}
+    redirect=$(redirect_uri_for "$base" <<<"$client")
+    cid=$(jq -r .clientId <<<"$client")
+    if [[ -z "$redirect" ]]; then
+        note "$label: client $cid has no usable redirect URI, login page not checked"
+        return
+    fi
+    url="$URL/realms/$realm/protocol/openid-connect/auth?response_type=code&scope=openid"
+    url+="&client_id=$(jq -rn --arg v "$cid" '$v|@uri')&redirect_uri=$(jq -rn --arg v "$redirect" '$v|@uri')"
+    url+="&code_challenge=$PKCE_CHALLENGE&code_challenge_method=S256"
+    read -r st loc < <(fetch_page "$url")
+    if [[ $st == 200 ]] && grep -qF "/login/$theme/" "$PAGE_BODY"; then
+        ok "$label: login page renders with $theme"
+    elif [[ $st == 200 ]]; then
+        fail "$label: login page renders, but not with $theme"
+    elif [[ $st == 30[1237] ]]; then
+        note "$label: login redirects to ${loc%%\?*} (e.g. an identity provider redirector), not checked"
+    else
+        fail "$label: login page gives HTTP $st (a template error shows up in Keycloak's log)"
+    fi
+}
+
+# $1 realm, $2 theme. Error page for an unknown client: 400 and the theme's resources.
+check_error_page() {
+    local realm=$1 theme=$2 st loc
+    read -r st loc < <(fetch_page "$URL/realms/$realm/protocol/openid-connect/auth?response_type=code&client_id=keycloak-upgrade-pipeline-no-such-client&redirect_uri=x")
+    if [[ $st == 400 ]] && grep -qF "/login/$theme/" "$PAGE_BODY"; then
+        ok "realm $realm: error page renders with $theme"
+    else
+        fail "realm $realm: error page gives HTTP $st$(grep -qF "/login/$theme/" "$PAGE_BODY" || echo ", without $theme")"
+    fi
+}
+
+# $1 = admin token.
+check_pages() {
+    local token=$1 ours="" t realms realm rtheme clients client cid n=0
+    while IFS='|' read -r _ _ t; do
+        [[ -d "$KC_HOME/themes/$t/login" ]] && ours+=" $t"
+    done < <(theme_lines)
+    [[ -n "$ours" ]] || return 0
+    echo "Pages:"
+    PAGE_BODY=$(mktemp)
+    realms=$(curl -sf -H "Authorization: Bearer $token" "$URL/admin/realms") \
+        || { fail "GET /admin/realms failed"; rm -f "$PAGE_BODY"; return; }
+    while IFS=$'\t' read -r realm rtheme; do
+        clients=$(curl -sf -H "Authorization: Bearer $token" "$URL/admin/realms/$realm/clients?max=100000") \
+            || { fail "realm $realm: GET clients failed"; continue; }
+        if [[ -n "$rtheme" && " $ours " == *" $rtheme "* ]]; then
+            n=$((n + 1))
+            check_error_page "$realm" "$rtheme"
+            # Login page via account-console, else the first OIDC client with the browser flow.
+            client=$(jq -c '[.[] | select(.enabled and .protocol == "openid-connect" and .standardFlowEnabled
+                               and (.bearerOnly | not) and ((.attributes.login_theme // "") == ""))]
+                            | (map(select(.clientId == "account-console")) + .) | first // empty' <<<"$clients")
+            if [[ -n "$client" ]]; then
+                check_login_page "$realm" "$client" "$rtheme" "realm $realm"
+            else
+                note "realm $realm: no OIDC client with the browser flow, login page not checked"
+            fi
+        fi
+        # Clients with a login theme of their own.
+        while IFS= read -r client; do
+            t=$(jq -r .attributes.login_theme <<<"$client")
+            [[ -n "$t" && " $ours " == *" $t "* ]] || continue
+            n=$((n + 1))
+            cid=$(jq -r .clientId <<<"$client")
+            if [[ $(jq -r .protocol <<<"$client") != openid-connect ]]; then
+                note "realm $realm, client $cid: $(jq -r .protocol <<<"$client") client, login page not checked"
+            else
+                check_login_page "$realm" "$client" "$t" "realm $realm, client $cid"
+            fi
+        done < <(jq -c '.[] | select(.enabled and (.attributes.login_theme // "") != "")' <<<"$clients")
+    done < <(jq -r '.[] | select(.enabled) | [.realm, (.loginTheme // "")] | @tsv' <<<"$realms")
+    [[ $n -gt 0 ]] || note "no enabled realm or client uses a login theme from release.env"
+    rm -f "$PAGE_BODY"
+}
+
 # ---- Runtime: has Keycloak loaded them? -------------------------------------------
 if [[ -n "$URL" ]]; then
     echo "Runtime ($URL):"
@@ -172,6 +279,7 @@ if [[ -n "$URL" ]]; then
                     fail "$ty theme $t is used by a realm/client but missing from the installation"
                 fi
             done
+            check_pages "$token"
         fi
     fi
 fi

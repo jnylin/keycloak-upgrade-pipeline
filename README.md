@@ -38,6 +38,9 @@ flowchart LR
   - the files are byte-identical to the tested build
   - every expected provider id and theme shows up in `/admin/serverinfo`
   - every provider id and theme the database *uses* exists in the new version
+  - for every realm and client whose login theme is in `release.env`, the
+    login page and the error page render with that theme (a template copied
+    from an older Keycloak fails here with HTTP 500, not in production)
   - the startup log has no errors (`ClassNotFoundException`, `NoSuchMethodError`, ...)
   - with `--compare`: nothing has disappeared since the previous installation
 - **Deploy** (`deploy.sh`) refuses if:
